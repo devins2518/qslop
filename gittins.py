@@ -5,10 +5,10 @@ from typing import List
 from scipy import integrate, stats
 from scipy.interpolate import interp1d
 
-# Transform seconds to milliseconds
-TIMESCALE = 10
-# Max job len is 1000 seconds
-MAX_JOB_LEN = TIMESCALE * 1000
+# Transform seconds to deciseconds
+TIMESCALE = 100
+# Max job len is 10000 seconds
+MAX_JOB_LEN = 10000 * TIMESCALE
 
 class LogT:
     def __init__(self, a=0.0, b=np.inf):
@@ -101,16 +101,15 @@ class LogT:
         q = rng.random(shape)
         return self.icdf(q, df, mu, sigma)
 
-logt = stats.make_distribution(
-    LogT(a=0.0, b=MAX_JOB_LEN)
-)
+logt = stats.make_distribution(LogT(a=0.0, b=MAX_JOB_LEN))
 
 class Job():
-    def __init__(self, arrival_time):
+    def __init__(self, arrival_time, service_time):
         self.arrival_time = arrival_time
-
-    def init(self, service_time):
         self.service_time = service_time
+        self.reset()
+
+    def reset(self):
         self.completed = False
         self.ran_for = 0
         self.waiting_time = 0
@@ -123,8 +122,8 @@ class Job():
         self.ran_for += dt
         if self.ran_for >= self.service_time:
             self.completed = True
-            self.waiting_time = t - self.arrival_time - self.service_time
-            self.response_time = t - self.arrival_time
+            self.waiting_time = t + dt - self.arrival_time - self.service_time
+            self.response_time = t + dt - self.arrival_time
 
 class SchedulingPolicy():
     @abstractmethod
@@ -135,7 +134,7 @@ class Gittins(SchedulingPolicy):
     @staticmethod
     def _gittins_index(dist, attained_service: float, grid_tail: np.ndarray, cum_surv_tail: np.ndarray) -> float:
         surv_a = dist.ccdf(attained_service)
-        if surv_a <= 1e-12:
+        if surv_a <= np.finfo(float).tiny:
             return np.inf
 
         mask = grid_tail > attained_service
@@ -157,16 +156,27 @@ class Gittins(SchedulingPolicy):
         )
         return float(np.max(ratios))
 
-    def __init__(self, service_dist, num_points: int = 500):
+    def __init__(self, service_dist, num_points: int = 2000):
         self.service_dist = service_dist
 
-        dist_upper = service_dist.icdf(0.9999)
+        support_upper = service_dist.support()[1]
 
-        fine_grid = np.linspace(0.0, dist_upper, num_points * 10)
+        # For unbounded distributions, use a numerical cutoff.
+        if np.isinf(support_upper):
+            support_upper = service_dist.icdf(0.9999)
+
+        fine_grid = np.linspace(0.0, support_upper, num_points * 10)
         fine_sf = service_dist.ccdf(fine_grid)
-        cum_surv = integrate.cumulative_trapezoid(fine_sf, fine_grid, initial=0.0)
+        cum_surv = integrate.cumulative_trapezoid(
+            fine_sf, fine_grid, initial=0.0
+        )
 
-        grid = np.linspace(0.0, dist_upper, num_points)
+        # Exclude the endpoint: Gittins index there is undefined
+        # as there are no larger candidate service thresholds.
+        grid = np.linspace(
+            0.0, support_upper, num_points, endpoint=False
+        )
+
         indices = [
             self._gittins_index(service_dist, a, fine_grid, cum_surv)
             for a in grid
@@ -192,12 +202,17 @@ class Serpt(SchedulingPolicy):
         integral, _ = integrate.quad(dist.ccdf, attained_service, dist.support()[1])
         return integral / surv_a
 
-    def __init__(self, service_dist):
+    def __init__(self, service_dist, num_points: int = 2000):
         self.service_dist = service_dist
-        upper = service_dist.icdf(0.9999)
 
-        grid = np.linspace(0, upper, 500)
-        ranks = [Serpt._serpt_rank(service_dist, a) for a in grid]
+        upper = service_dist.support()[1]
+
+        if np.isinf(upper):
+            upper = service_dist.icdf(0.9999)
+
+        grid = np.linspace(0, upper, num_points, endpoint=False)
+
+        ranks = list(Serpt._serpt_rank(service_dist, a) for a in grid)
 
         self.tick_grid = grid * TIMESCALE
         self.tick_ranks = np.array(ranks) * TIMESCALE
@@ -211,39 +226,44 @@ class Serpt(SchedulingPolicy):
 
 # Models M/G/1 queue
 class Queue():
-    def __init__(self, njobs, arrival_rate):
+    def __init__(self, njobs, arrival_rate, service_dist):
         self.njobs = njobs
         self.t = 0
-        self.active_service_index = None
 
         # Keep the order of this list stable
-        self.waiting_jobs = []
+        self.jobs = []
         arrival_times = stats.expon(scale=1 / arrival_rate).rvs(size=self.njobs) * TIMESCALE
         arrival_times = np.cumsum(np.rint(arrival_times).astype(int))
-        for arrival_time in arrival_times:
-            self.waiting_jobs.append(Job(arrival_time))
+        service_times = np.rint(service_dist.sample((self.njobs,)) * TIMESCALE).astype(int)
+        for arrival_time, service_time in zip(arrival_times, service_times):
+            self.jobs.append(Job(arrival_time, service_time))
 
+        self.waiting_jobs = []
         self.active_jobs = []
         self.completed_jobs = []
 
-    def simulate(self, service_dist, policy: SchedulingPolicy):
-        service_times = np.rint(service_dist.sample((self.njobs,)) * TIMESCALE).astype(int)
-        for (job, service_time) in zip(self.waiting_jobs, service_times):
-            job.init(service_time)
+    def simulate(self, policy: SchedulingPolicy):
+        self.t = 0
+
+        self.waiting_jobs = sorted(self.jobs, key=lambda job: job.arrival_time)
+        self.active_jobs = []
+        self.completed_jobs = []
+        for job in self.jobs:
+            job.reset()
 
         while len(self.completed_jobs) != self.njobs:
             self.tick(policy)
-        print("Arrival: ", list(x.arrival_time for x in self.completed_jobs))
-        print("Service time: ", np.mean([x.service_time for x in self.completed_jobs]) / TIMESCALE)
-        print("Response time: ", np.mean([x.response_time for x in self.completed_jobs]) / TIMESCALE)
-        print("Waiting time: ", np.mean([x.waiting_time for x in self.completed_jobs]) / TIMESCALE)
-        print(f"Finished")
+
+        print("Service time:", np.mean([x.service_time for x in self.completed_jobs]) / TIMESCALE)
+        print("Response time:", np.mean([x.response_time for x in self.completed_jobs]) / TIMESCALE)
+        print("Waiting time:", np.mean([x.waiting_time for x in self.completed_jobs]) / TIMESCALE)
+        print("Finished")
 
     def tick(self, policy: SchedulingPolicy):
         if not self.active_jobs and self.waiting_jobs:
             self.t = max(self.t, self.waiting_jobs[0].arrival_time)
-        if self.t % 10000 == 0:
-            print(f"t: {self.t}, {len(self.active_jobs)}")
+        # if self.t % 10000 == 0:
+        #     print(f"t: {self.t}, {len(self.active_jobs)}")
 
         while self.waiting_jobs and self.waiting_jobs[0].arrival_time <= self.t:
             self.active_jobs.append(self.waiting_jobs.pop(0))
@@ -257,17 +277,25 @@ class Queue():
 
 if __name__ == '__main__':
     arrival_rate = 0.5
-    # service_dist = stats.expon(scale=1 / (2 * arrival_rate))
     small_dist = logt(df=3.5, mu=5.7, sigma=0.2)
     medium_dist = logt(df=3.5, mu=7, sigma=0.2)
     large_dist = logt(df=3.5, mu=8.3, sigma=0.2)
-    service_dist = stats.Mixture([small_dist, medium_dist, large_dist], weights=[0.3, 0.4, 0.3])
+    service_dist = stats.Mixture([small_dist, medium_dist, large_dist], weights=[0.4, 0.3, 0.3])
+    predicted_service_dist = stats.Mixture([small_dist, medium_dist, large_dist], weights=[0.41, 0.29, 0.3])
+    print(f"true distribution: u={service_dist.mean()}, sigma={np.sqrt(service_dist.variance())}")
+    print(f"predicted distribution: u={predicted_service_dist.mean()}, sigma={np.sqrt(predicted_service_dist.variance())}")
 
+
+    q = Queue(njobs=100, arrival_rate=0.5, service_dist=service_dist)
+    print("-> Gittins w/ true distribution:")
     gittins = Gittins(service_dist)
+    q.simulate(gittins)
+    print("-> Serpt w/ true distribution")
     serpt = Serpt(service_dist)
-
-    q = Queue(njobs=100, arrival_rate=0.5)
-    print("-> Gittins")
-    q.simulate(service_dist, gittins)
-    print("-> Serpt")
-    q.simulate(service_dist, serpt)
+    q.simulate(serpt)
+    print("-> Gittins w/ predicted distribution:")
+    gittins = Gittins(predicted_service_dist)
+    q.simulate(gittins)
+    print("-> Serpt w/ predicted distribution")
+    serpt = Serpt(predicted_service_dist)
+    q.simulate(serpt)
