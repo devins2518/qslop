@@ -4,9 +4,10 @@ import matplotlib.pyplot as plt
 from typing import List
 from scipy import integrate, stats
 from scipy.interpolate import interp1d
+from numba import njit
 
 # Transform seconds to deciseconds
-TIMESCALE = 10
+TIMESCALE = 1000
 # Max job len is 10000 seconds
 MAX_JOB_LEN = 10000
 
@@ -189,60 +190,41 @@ class SchedulingPolicy(ABC):
             return 0
         return int(np.argmin(self.rank(active_jobs)))
 
+@njit
+def compute_gittins(surv, cum_surv):
+    n = len(surv) - 1
+    indices = np.full(n, -np.inf)
+
+    for i in range(n):
+        if surv[i] <= 1e-300:
+            continue
+
+        best = 0.0
+
+        for j in range(i + 1, n + 1):
+            denominator = cum_surv[j] - cum_surv[i]
+
+            if denominator > 1e-15:
+                ratio = (surv[i] - surv[j]) / denominator
+
+                if ratio > best:
+                    best = ratio
+
+        indices[i] = -best
+
+    return indices
+
 class Gittins(SchedulingPolicy):
-    @staticmethod
-    def _gittins_index(dist, attained_service: float, grid_tail: np.ndarray, cum_surv_tail: np.ndarray) -> float:
-        surv_a = dist.ccdf(attained_service)
-        if surv_a <= np.finfo(float).tiny:
-            return -np.inf
-
-        mask = grid_tail > attained_service
-        if not np.any(mask):
-            return -np.inf
-
-        b_vals = grid_tail[mask]
-        cum_b = cum_surv_tail[mask]
-        cum_a = np.interp(attained_service, grid_tail, cum_surv_tail)
-
-        prob_complete = surv_a - dist.ccdf(b_vals)
-        expected_work = cum_b - cum_a
-
-        ratios = np.divide(
-            prob_complete,
-            expected_work,
-            out=np.zeros_like(prob_complete),
-            where=expected_work > 1e-15,
-        )
-        return -float(np.max(ratios))
-
-    def __init__(self, service_dist, num_points: int = 2000):
+    def __init__(self, service_dist):
         self.service_dist = service_dist
+        n = TIMESCALE * MAX_JOB_LEN
 
-        support_upper = service_dist.support()[1]
+        grid = np.arange(n + 1) / TIMESCALE
+        surv = service_dist.ccdf(grid)
 
-        # For unbounded distributions, use a numerical cutoff.
-        if np.isinf(support_upper):
-            support_upper = service_dist.icdf(0.9999)
+        cum_surv = integrate.cumulative_trapezoid(surv, grid, initial=0.0)
 
-        fine_grid = np.linspace(0.0, support_upper, num_points * 10)
-        fine_sf = service_dist.ccdf(fine_grid)
-        cum_surv = integrate.cumulative_trapezoid(
-            fine_sf, fine_grid, initial=0.0
-        )
-
-        # Exclude the endpoint: Gittins index there is undefined
-        # as there are no larger candidate service thresholds.
-        grid = np.linspace(
-            0.0, support_upper, num_points, endpoint=False
-        )
-
-        indices = [
-            self._gittins_index(service_dist, a, fine_grid, cum_surv)
-            for a in grid
-        ]
-
-        self.tick_grid = grid * TIMESCALE
-        self.tick_indices = np.array(indices) / TIMESCALE
+        self.tick_indices = compute_gittins(surv, cum_surv)
 
     def rank(self, active_jobs: List[Job]) -> List[float]:
         ran_for = np.fromiter(
@@ -250,48 +232,27 @@ class Gittins(SchedulingPolicy):
             dtype=np.intp,
             count=len(active_jobs)
         )
-        return np.interp(ran_for, self.tick_grid, self.tick_indices)
+        return self.tick_indices[ran_for]
 
 class Serpt(SchedulingPolicy):
-    @staticmethod
-    def _serpt_rank(dist, attained_service: float) -> float:
-        surv_a = dist.ccdf(attained_service)
-        if surv_a <= 0:
-            return np.inf
-
-        integral, _ = integrate.quad(dist.ccdf, attained_service, dist.support()[1])
-        return integral / surv_a
-
-    def __init__(self, service_dist, num_points=2000):
+    def __init__(self, service_dist):
         self.service_dist = service_dist
-        upper = service_dist.support()[1]
-        if np.isinf(upper):
-            upper = service_dist.icdf(0.9999)
-        fine_grid = np.linspace(
-            0.0, upper, num_points * 10
-        )
-        fine_sf = service_dist.ccdf(fine_grid)
-        cum_surv = integrate.cumulative_trapezoid(
-            fine_sf,
-            fine_grid,
-            initial=0.0
-        )
-        grid = np.linspace(
-            0.0, upper, num_points, endpoint=False
-        )
+        n = TIMESCALE * MAX_JOB_LEN
+
+        grid = np.arange(n + 1) / TIMESCALE
         surv = service_dist.ccdf(grid)
-        integral_remaining = (
-            cum_surv[-1] - np.interp(
-                grid, fine_grid, cum_surv
-            )
-        )
+
+        cum_surv = integrate.cumulative_trapezoid(surv, grid, initial=0.0)
+
+        # Integral from a to the end of the grid.
+        integral_remaining = cum_surv[-1] - cum_surv[:-1]
+
         ranks = np.divide(
             integral_remaining,
-            surv,
-            out=np.full_like(integral_remaining, np.inf),
-            where=surv > 0
+            surv[:-1],
+            out=np.full(n, np.inf),
+            where=surv[:-1] > 0
         )
-        self.tick_grid = grid * TIMESCALE
         self.tick_ranks = ranks * TIMESCALE
 
     def rank(self, active_jobs):
@@ -300,8 +261,8 @@ class Serpt(SchedulingPolicy):
             dtype=np.intp,
             count=len(active_jobs)
         )
-
-        return np.interp(ran_for, self.tick_grid, self.tick_ranks)
+        ran_for = np.clip(ran_for, 0, len(self.tick_ranks) - 1)
+        return self.tick_ranks[ran_for]
 
 # Models M/G/1 queue
 class Queue():
@@ -367,9 +328,9 @@ def main():
 
 
     arrival_rate = .75 / service_dist.mean()
-    q = Queue(njobs=100, arrival_rate=0.5, service_dist=service_dist)
-    print("-> Gittins w/ true distribution:")
+    q = Queue(njobs=1000, arrival_rate=arrival_rate, service_dist=service_dist)
     gittins = Gittins(service_dist)
+    print("-> Gittins w/ true distribution:")
     # start = time.perf_counter()
     q.simulate(gittins)
     # print(f"gittins runtime: {time.perf_counter() - start}")
