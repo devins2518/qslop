@@ -5,9 +5,10 @@ from typing import List
 from scipy import integrate, stats
 from scipy.interpolate import interp1d
 from numba import njit
+import time
 
-# Transform seconds to deciseconds
-TIMESCALE = 1000
+# Simulate at a higher fidelity
+TIMESCALE = 1
 # Max job len is 10000 seconds
 MAX_JOB_LEN = 10000
 
@@ -195,22 +196,81 @@ def compute_gittins(surv, cum_surv):
     n = len(surv) - 1
     indices = np.full(n, -np.inf)
 
-    for i in range(n):
-        if surv[i] <= 1e-300:
-            continue
+    # Future points, ordered by decreasing x coordinate.
+    hull = np.empty(n + 1, dtype=np.int64)
+    hull[0] = n
+    hull_size = 1
 
-        best = 0.0
+    for i in range(n - 1, -1, -1):
+        x0 = cum_surv[i]
+        y0 = surv[i]
 
-        for j in range(i + 1, n + 1):
-            denominator = cum_surv[j] - cum_surv[i]
+        # Query only when this starting point is valid.
+        if y0 > 1e-300:
+            # Binary search in increasing-x order.
+            # The hull itself is stored in decreasing-x order.
+            lo = 0
+            hi = hull_size - 1
+
+            while lo < hi:
+                mid = (lo + hi) // 2
+
+                j1 = hull[hull_size - 1 - mid]
+                j2 = hull[hull_size - 2 - mid]
+
+                d1 = cum_surv[j1] - x0
+                d2 = cum_surv[j2] - x0
+
+                r1 = -np.inf
+                r2 = -np.inf
+
+                if d1 > 1e-15:
+                    r1 = (y0 - surv[j1]) / d1
+
+                if d2 > 1e-15:
+                    r2 = (y0 - surv[j2]) / d2
+
+                if r2 > r1:
+                    lo = mid + 1
+                else:
+                    hi = mid
+
+            j = hull[hull_size - 1 - lo]
+            denominator = cum_surv[j] - x0
 
             if denominator > 1e-15:
-                ratio = (surv[i] - surv[j]) / denominator
+                indices[i] = -max(
+                    0.0,
+                    (y0 - surv[j]) / denominator
+                )
+            else:
+                indices[i] = 0.0
 
-                if ratio > best:
-                    best = ratio
+        # Insert the current point into the lower convex hull.
+        # Skip duplicate x coordinates: the existing future point
+        # dominates the current point.
+        if x0 < cum_surv[hull[hull_size - 1]]:
+            while hull_size >= 2:
+                a = hull[hull_size - 2]
+                b = hull[hull_size - 1]
 
-        indices[i] = -best
+                cross = (
+                    (cum_surv[b] - cum_surv[a]) *
+                    (surv[i] - surv[a])
+                    -
+                    (surv[b] - surv[a]) *
+                    (cum_surv[i] - cum_surv[a])
+                )
+
+                # Descending-x lower hull:
+                # retain clockwise turns.
+                if cross < 0.0:
+                    break
+
+                hull_size -= 1
+
+            hull[hull_size] = i
+            hull_size += 1
 
     return indices
 
@@ -239,12 +299,12 @@ class Serpt(SchedulingPolicy):
         self.service_dist = service_dist
         n = TIMESCALE * MAX_JOB_LEN
 
-        grid = np.arange(n + 1) / TIMESCALE
-        surv = service_dist.ccdf(grid)
+        grid = np.arange(n + 1, dtype=np.float64) / TIMESCALE
+        surv = np.asarray(service_dist.ccdf(grid), dtype=np.float64)
 
         cum_surv = integrate.cumulative_trapezoid(surv, grid, initial=0.0)
 
-        # Integral from a to the end of the grid.
+        # Expected remaining service time.
         integral_remaining = cum_surv[-1] - cum_surv[:-1]
 
         ranks = np.divide(
@@ -261,7 +321,6 @@ class Serpt(SchedulingPolicy):
             dtype=np.intp,
             count=len(active_jobs)
         )
-        ran_for = np.clip(ran_for, 0, len(self.tick_ranks) - 1)
         return self.tick_ranks[ran_for]
 
 # Models M/G/1 queue
@@ -326,19 +385,18 @@ def main():
     print(f"true distribution: u={service_dist.mean()}, sigma={np.sqrt(service_dist.variance())}")
     print(f"predicted distribution: u={predicted_service_dist.mean()}, sigma={np.sqrt(predicted_service_dist.variance())}")
 
-
     arrival_rate = .75 / service_dist.mean()
-    q = Queue(njobs=1000, arrival_rate=arrival_rate, service_dist=service_dist)
+    q = Queue(njobs=100000, arrival_rate=arrival_rate, service_dist=service_dist)
     gittins = Gittins(service_dist)
     print("-> Gittins w/ true distribution:")
-    # start = time.perf_counter()
+    start = time.perf_counter()
     q.simulate(gittins)
-    # print(f"gittins runtime: {time.perf_counter() - start}")
+    print(f"gittins runtime: {time.perf_counter() - start}")
     print("-> Serpt w/ true distribution")
     serpt = Serpt(service_dist)
-    # start = time.perf_counter()
+    start = time.perf_counter()
     q.simulate(serpt)
-    # print(f"serpt runtime: {time.perf_counter() - start}")
+    print(f"serpt runtime: {time.perf_counter() - start}")
     # print("-> Gittins w/ predicted distribution:")
     # gittins = Gittins(predicted_service_dist)
     # q.simulate(gittins)
