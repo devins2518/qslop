@@ -106,8 +106,9 @@ class LogT:
 logt = stats.make_distribution(LogT(a=0.0, b=MAX_JOB_LEN))
 
 class JobList():
-    def __init__(self, njobs, arrival_times, service_times):
+    def __init__(self, njobs, arrival_times, classes, service_times):
         self.arrival_times = np.asarray(arrival_times, dtype=np.int64)
+        self.classes = np.asarray(classes, dtype=np.int32)
         self.service_times = np.asarray(service_times, dtype=np.int64)
         self.completed = np.full(njobs, False, dtype=bool)
         self.ran_for = np.full(njobs, 0, dtype=np.int64)
@@ -132,6 +133,10 @@ class Job():
     @property
     def service_time(self):
         return self.job_list.service_times[self.id]
+
+    @property
+    def Class(self):
+        return self.job_list.classes[self.id]
 
     @property
     def ran_for(self):
@@ -284,7 +289,7 @@ class Gittins(SchedulingPolicy):
 
         cum_surv = integrate.cumulative_trapezoid(surv, grid, initial=0.0)
 
-        self.tick_indices = compute_gittins(surv, cum_surv)
+        self.tick_ranks = compute_gittins(surv, cum_surv)
 
     def rank(self, active_jobs: List[Job]) -> List[float]:
         ran_for = np.fromiter(
@@ -292,7 +297,7 @@ class Gittins(SchedulingPolicy):
             dtype=np.intp,
             count=len(active_jobs)
         )
-        return self.tick_indices[ran_for]
+        return self.tick_ranks[ran_for]
 
 class Serpt(SchedulingPolicy):
     def __init__(self, service_dist):
@@ -323,9 +328,159 @@ class Serpt(SchedulingPolicy):
         )
         return self.tick_ranks[ran_for]
 
+class Predictor(ABC):
+    def __init__(self, service_dists):
+        self.service_dists = service_dists
+
+    @abstractmethod
+    def predict(self, job: Job):
+        pass
+
+class MinEstimatedMeanPredictor(Predictor):
+    def __init__(self, service_dists):
+        super().__init__(service_dists)
+        self.nclasses = len(service_dists)
+        grid = np.arange(MAX_JOB_LEN + 1, dtype=np.float64)
+
+        remaining_means = np.empty((self.nclasses, len(grid)), dtype=np.float64)
+
+        for c, dist in enumerate(service_dists):
+            surv = np.asarray(dist.ccdf(grid), dtype=np.float64)
+            # Calculate integral from t to MAX_JOB_LEN.
+            tail_integral = -integrate.cumulative_trapezoid(surv[::-1], grid[::-1], initial=0.0)[::-1]
+            # Expected remaining service time conditional on survival.
+            remaining_means[c] = np.divide(tail_integral, surv, out=np.full(len(grid), np.inf), where=surv > 0)
+
+        # Cache the winning class for every attained-service value.
+        self.tick_predictions = np.argmin(remaining_means, axis=0).astype(np.int32)
+
+    def predict(self, job):
+        attained = min(job.ran_for, MAX_JOB_LEN)
+        return self.tick_predictions[attained]
+
+class CrossingPdfPredictor(Predictor):
+    def __init__(self, service_dists):
+        super().__init__(service_dists)
+        self.nclasses = len(service_dists)
+
+        if self.nclasses == 0:
+            raise ValueError("At least one service distribution is required")
+
+        grid = np.arange(MAX_JOB_LEN + 1)
+
+        # Evaluate every class PDF.
+        pdfs = np.asarray([dist.pdf(grid) for dist in service_dists])
+
+        # Determine the most likely class at each attained service.
+        best_class = np.argmax(pdfs, axis=0)
+
+        # Find every point where the winning class changes.
+        crossings = np.where(np.diff(best_class) != 0)[0] + 1
+
+        self.cutoffs = grid[crossings]
+        self.classes = best_class[np.concatenate((
+            np.array([0]),
+            crossings
+        ))]
+
+    def predict(self, job):
+        idx = np.searchsorted(self.cutoffs, job.ran_for, side="right")
+        return self.classes[idx]
+
+class AccuracyPredictor(Predictor):
+    def __init__(self, service_dists, accuracy):
+        super().__init__(service_dists)
+
+        self.nclasses = len(service_dists)
+        if self.nclasses == 1:
+            self.probabilities = np.ones((1, 1))
+        else:
+            self.probabilities = np.full((self.nclasses, self.nclasses), (1 - accuracy) / (self.nclasses - 1))
+            np.fill_diagonal(self.probabilities, accuracy)
+        self.rng = np.random.default_rng(0)
+        self.job_classes = {}
+
+    def predict(self, job):
+        if job.id not in self.job_classes:
+            self.job_classes[job.id] = self.rng.choice(self.nclasses, p=self.probabilities[job.Class, :])
+        return self.job_classes[job.id]
+
+class PredictedPolicy(SchedulingPolicy):
+    def __init__(self, service_dists, predictor: Predictor, policy_class):
+        self.service_dists = service_dists
+        self.predictor = predictor
+        self.policy_class = policy_class
+
+        policies = [policy_class(service_dist) for service_dist in service_dists]
+        self.policy_ranks = [policy.tick_ranks for policy in policies]
+
+    def rank(self, active_jobs: List[Job]) -> List[float]:
+        predicted_classes = np.fromiter(
+            (self.predictor.predict(job) for job in active_jobs),
+            dtype=np.int32,
+            count=len(active_jobs)
+        )
+
+        ran_for = np.fromiter(
+            (job.ran_for for job in active_jobs),
+            dtype=np.intp,
+            count=len(active_jobs)
+        )
+        ranks = np.empty(len(active_jobs), dtype=np.float64)
+        for c, policy_ranks in enumerate(self.policy_ranks):
+            mask = predicted_classes == c
+            ranks[mask] = policy_ranks[ran_for[mask]]
+
+        return ranks
+
+def nonstationary_service_mixture(arrival_times, service_dists):
+    rng = np.random.default_rng(seed=0)
+
+    period_mu = 100
+    period_sigma = .1
+
+    nclasses = len(service_dists)
+    njobs = len(arrival_times)
+
+    if nclasses == 1:
+        classes = np.zeros(njobs, dtype=np.int32)
+        service_times = np.rint(
+            service_dists[0].sample((njobs,)) * TIMESCALE
+        ).astype(np.int64)
+        return classes, service_times
+
+    classes = np.empty(njobs, dtype=np.int32)
+    service_times = np.empty(njobs, dtype=np.int64)
+
+    weights = np.full(nclasses, 1.0 / nclasses)
+    weight_shift = 0.05
+    next_change = rng.normal(period_mu, period_sigma)
+
+    for i, arrival_time in enumerate(arrival_times):
+        # Apply all distribution changes that occurred before this arrival.
+        while arrival_time >= next_change:
+            favored_class = rng.integers(nclasses)
+
+            # Shift probability mass toward the favored class.
+            weights *= 1.0 - weight_shift
+            weights[favored_class] += weight_shift
+
+            # Schedule the next change.
+            next_change += max(1.0, rng.normal(period_mu, period_sigma))
+
+        # Sample the job's class.
+        job_class = rng.choice(nclasses, p=weights)
+
+        classes[i] = job_class
+
+        # Sample its service time.
+        service_times[i] = max(1, int(np.rint(service_dists[job_class].sample() * TIMESCALE)))
+
+    return classes, service_times
+
 # Models M/G/1 queue
 class Queue():
-    def __init__(self, njobs, arrival_rate, service_dist):
+    def __init__(self, njobs, arrival_rate, service_dists):
         self.njobs = njobs
         self.t = 0
         self.next_job = 0
@@ -333,8 +488,8 @@ class Queue():
         # Keep the order of this list stable
         arrival_times = stats.expon(scale=1 / arrival_rate).rvs(size=self.njobs) * TIMESCALE
         arrival_times = np.cumsum(np.rint(arrival_times).astype(int))
-        service_times = np.rint(service_dist.sample((self.njobs,)) * TIMESCALE).astype(int)
-        self.job_list = JobList(self.njobs, arrival_times, service_times)
+        classes, service_times = nonstationary_service_mixture(arrival_times, service_dists)
+        self.job_list = JobList(self.njobs, arrival_times, classes, service_times)
         self.jobs = [Job(self.job_list, i) for i in range(self.njobs)]
 
         self.active_jobs = []
@@ -380,23 +535,27 @@ def main():
     small_dist = logt(df=3.5, mu=5.7, sigma=0.2)
     medium_dist = logt(df=3.5, mu=7, sigma=0.2)
     large_dist = logt(df=3.5, mu=8.3, sigma=0.2)
-    service_dist = stats.Mixture([small_dist, medium_dist, large_dist], weights=[0.4, 0.3, 0.3])
-    predicted_service_dist = stats.Mixture([small_dist, medium_dist, large_dist], weights=[0.41, 0.29, 0.3])
-    print(f"true distribution: u={service_dist.mean()}, sigma={np.sqrt(service_dist.variance())}")
-    print(f"predicted distribution: u={predicted_service_dist.mean()}, sigma={np.sqrt(predicted_service_dist.variance())}")
+    service_dists = [small_dist, medium_dist, large_dist]
 
-    arrival_rate = .75 / service_dist.mean()
-    q = Queue(njobs=100000, arrival_rate=arrival_rate, service_dist=service_dist)
-    gittins = Gittins(service_dist)
-    print("-> Gittins w/ true distribution:")
-    start = time.perf_counter()
-    q.simulate(gittins)
-    print(f"gittins runtime: {time.perf_counter() - start}")
-    print("-> Serpt w/ true distribution")
-    serpt = Serpt(service_dist)
-    start = time.perf_counter()
-    q.simulate(serpt)
-    print(f"serpt runtime: {time.perf_counter() - start}")
+    arrival_rate = .5 / small_dist.mean()
+    q = Queue(njobs=1000, arrival_rate=arrival_rate, service_dists=service_dists)
+    predictors = [MinEstimatedMeanPredictor(service_dists), CrossingPdfPredictor(service_dists), AccuracyPredictor(service_dists, 0.8)]
+    policies = [PredictedPolicy(service_dists, p, s) for p in predictors for s in [Gittins, Serpt]]
+    for policy in policies:
+        print(f"-> Simulating {policy.predictor.__class__.__name__}, {policy.policy_class.__name__}:")
+        start = time.perf_counter()
+        q.simulate(policy)
+        print(f"Runtime: {time.perf_counter() - start}")
+    # gittins = Gittins(service_dist)
+    # print("-> Gittins w/ true distribution:")
+    # start = time.perf_counter()
+    # q.simulate(gittins)
+    # print(f"gittins runtime: {time.perf_counter() - start}")
+    # print("-> Serpt w/ true distribution")
+    # serpt = Serpt(service_dist)
+    # start = time.perf_counter()
+    # q.simulate(serpt)
+    # print(f"serpt runtime: {time.perf_counter() - start}")
     # print("-> Gittins w/ predicted distribution:")
     # gittins = Gittins(predicted_service_dist)
     # q.simulate(gittins)
