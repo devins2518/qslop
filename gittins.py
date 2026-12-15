@@ -7,6 +7,7 @@ from scipy.interpolate import interp1d
 from numba import njit
 import time
 
+SEED = 0
 # Simulate at a higher fidelity
 TIMESCALE = 1
 # Max job len is 10000 seconds
@@ -98,7 +99,7 @@ class LogT:
 
     def sample(self, shape, *, df, mu, sigma, rng=None):
         if rng is None:
-            rng = np.random.default_rng()
+            rng = np.random.default_rng(SEED)
 
         q = rng.random(shape)
         return self.icdf(q, df, mu, sigma)
@@ -397,7 +398,7 @@ class AccuracyPredictor(Predictor):
         else:
             self.probabilities = np.full((self.nclasses, self.nclasses), (1 - accuracy) / (self.nclasses - 1))
             np.fill_diagonal(self.probabilities, accuracy)
-        self.rng = np.random.default_rng(0)
+        self.rng = np.random.default_rng(SEED)
         self.job_classes = {}
 
     def predict(self, job):
@@ -434,7 +435,7 @@ class PredictedPolicy(SchedulingPolicy):
         return ranks
 
 def nonstationary_service_mixture(arrival_times, service_dists):
-    rng = np.random.default_rng(seed=0)
+    rng = np.random.default_rng(seed=SEED)
 
     period_mu = 100
     period_sigma = .1
@@ -445,7 +446,7 @@ def nonstationary_service_mixture(arrival_times, service_dists):
     if nclasses == 1:
         classes = np.zeros(njobs, dtype=np.int32)
         service_times = np.rint(
-            service_dists[0].sample((njobs,)) * TIMESCALE
+            service_dists[0].sample((njobs,), rng=rng) * TIMESCALE
         ).astype(np.int64)
         return classes, service_times
 
@@ -474,7 +475,7 @@ def nonstationary_service_mixture(arrival_times, service_dists):
         classes[i] = job_class
 
         # Sample its service time.
-        service_times[i] = max(1, int(np.rint(service_dists[job_class].sample() * TIMESCALE)))
+        service_times[i] = max(1, int(np.rint(service_dists[job_class].sample(rng=rng) * TIMESCALE)))
 
     return classes, service_times
 
@@ -486,7 +487,7 @@ class Queue():
         self.next_job = 0
 
         # Keep the order of this list stable
-        arrival_times = stats.expon(scale=1 / arrival_rate).rvs(size=self.njobs) * TIMESCALE
+        arrival_times = stats.expon(scale=1 / arrival_rate).rvs(size=self.njobs, random_state=SEED) * TIMESCALE
         arrival_times = np.cumsum(np.rint(arrival_times).astype(int))
         classes, service_times = nonstationary_service_mixture(arrival_times, service_dists)
         self.job_list = JobList(self.njobs, arrival_times, classes, service_times)
@@ -538,7 +539,7 @@ def main():
     service_dists = [small_dist, medium_dist, large_dist]
 
     arrival_rate = .5 / small_dist.mean()
-    q = Queue(njobs=1000, arrival_rate=arrival_rate, service_dists=service_dists)
+    q = Queue(njobs=100, arrival_rate=arrival_rate, service_dists=service_dists)
     predictors = [MinEstimatedMeanPredictor(service_dists), CrossingPdfPredictor(service_dists), AccuracyPredictor(service_dists, 0.8)]
     policies = [PredictedPolicy(service_dists, p, s) for p in predictors for s in [Gittins, Serpt]]
     for policy in policies:
