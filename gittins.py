@@ -180,22 +180,62 @@ class Job():
     def run(self, t, dt):
         # assert t >= self.arrival_time
         # assert not self.completed
-        
+
         self.ran_for += dt
         if self.ran_for >= self.service_time:
             self.completed = True
             self.waiting_time = t + dt - self.arrival_time - self.service_time
             self.response_time = t + dt - self.arrival_time
 
+@njit(cache=True)
+def first_true(arr):
+    for i in range(len(arr)):
+        if arr[i]:
+            return i
+    return len(arr)
+
 class SchedulingPolicy(ABC):
     @abstractmethod
     def rank(self, active_jobs: List[Job]) -> List[float]:
         pass
 
+    @abstractmethod
+    def rank_values(self, job):
+        pass
+
+    # Returns (job idx, run time)
     def schedule(self, active_jobs: List[Job]):
         if len(active_jobs) == 1:
-            return 0
-        return int(np.argmin(self.rank(active_jobs)))
+            return 0, np.inf
+        ranks = self.rank(active_jobs)
+        selected = int(np.argmin(ranks))
+        time_to_run = self.time_to_rank_change(active_jobs, selected, ranks)
+        return selected, time_to_run
+
+
+    def time_to_rank_change(self, active_jobs, selected, ranks):
+        if len(active_jobs) <= 1:
+            return np.inf
+
+        job = active_jobs[selected]
+
+        ranks = ranks.copy()
+        ranks[selected] = np.inf
+
+        next_job_id = active_jobs[np.argmin(ranks)].id
+        next_job_rank = np.amin(ranks)
+
+        future_ranks = self.rank_values(active_jobs[selected])[job.ran_for+1:job.service_time+1]
+        # print(f"selected {selected}, next job id: {next_job_id} with rank {next_job_rank}")
+        # print(future_ranks)
+        # print(future_ranks >= next_job_rank)
+
+
+        idx = first_true(future_ranks >= next_job_rank)
+        dt = idx + 1 if idx < len(future_ranks) else len(future_ranks)
+        # print(f"runnign for {dt}")
+        return dt
+
 
 @njit
 def compute_gittins(surv, cum_surv):
@@ -300,6 +340,9 @@ class Gittins(SchedulingPolicy):
         )
         return self.tick_ranks[ran_for]
 
+    def rank_values(self, job):
+        return self.tick_ranks
+
 class Serpt(SchedulingPolicy):
     def __init__(self, service_dist):
         self.service_dist = service_dist
@@ -329,6 +372,9 @@ class Serpt(SchedulingPolicy):
         )
         return self.tick_ranks[ran_for]
 
+    def rank_values(self, job):
+        return self.tick_ranks
+
 class Predictor(ABC):
     def __init__(self, service_dists):
         self.service_dists = service_dists
@@ -341,23 +387,19 @@ class MinEstimatedMeanPredictor(Predictor):
     def __init__(self, service_dists):
         super().__init__(service_dists)
         self.nclasses = len(service_dists)
-        grid = np.arange(MAX_JOB_LEN + 1, dtype=np.float64)
+        grid = np.arange(MAX_JOB_LEN, dtype=np.float64)
 
-        remaining_means = np.empty((self.nclasses, len(grid)), dtype=np.float64)
+        remaining_means = np.empty((self.nclasses, MAX_JOB_LEN), dtype=np.float64)
 
         for c, dist in enumerate(service_dists):
             surv = np.asarray(dist.ccdf(grid), dtype=np.float64)
-            # Calculate integral from t to MAX_JOB_LEN.
             tail_integral = -integrate.cumulative_trapezoid(surv[::-1], grid[::-1], initial=0.0)[::-1]
-            # Expected remaining service time conditional on survival.
-            remaining_means[c] = np.divide(tail_integral, surv, out=np.full(len(grid), np.inf), where=surv > 0)
+            remaining_means[c] = np.divide(tail_integral, surv, out=np.full(MAX_JOB_LEN, np.inf), where=surv > 0)
 
-        # Cache the winning class for every attained-service value.
         self.tick_predictions = np.argmin(remaining_means, axis=0).astype(np.int32)
 
     def predict(self, job):
-        attained = min(job.ran_for, MAX_JOB_LEN)
-        return self.tick_predictions[attained]
+        return self.tick_predictions[min(job.ran_for, MAX_JOB_LEN - 1)]
 
 class CrossingPdfPredictor(Predictor):
     def __init__(self, service_dists):
@@ -367,26 +409,12 @@ class CrossingPdfPredictor(Predictor):
         if self.nclasses == 0:
             raise ValueError("At least one service distribution is required")
 
-        grid = np.arange(MAX_JOB_LEN + 1)
-
-        # Evaluate every class PDF.
+        grid = np.arange(MAX_JOB_LEN)
         pdfs = np.asarray([dist.pdf(grid) for dist in service_dists])
-
-        # Determine the most likely class at each attained service.
-        best_class = np.argmax(pdfs, axis=0)
-
-        # Find every point where the winning class changes.
-        crossings = np.where(np.diff(best_class) != 0)[0] + 1
-
-        self.cutoffs = grid[crossings]
-        self.classes = best_class[np.concatenate((
-            np.array([0]),
-            crossings
-        ))]
+        self.tick_predictions = np.argmax(pdfs, axis=0).astype(np.int32)
 
     def predict(self, job):
-        idx = np.searchsorted(self.cutoffs, job.ran_for, side="right")
-        return self.classes[idx]
+        return self.tick_predictions[min(job.ran_for, MAX_JOB_LEN - 1)]
 
 class AccuracyPredictor(Predictor):
     def __init__(self, service_dists, accuracy):
@@ -414,6 +442,12 @@ class PredictedPolicy(SchedulingPolicy):
 
         policies = [policy_class(service_dist) for service_dist in service_dists]
         self.policy_ranks = [policy.tick_ranks for policy in policies]
+        self.combined_rank_values = np.empty(MAX_JOB_LEN)
+
+        if not isinstance(self.predictor, AccuracyPredictor):
+            for c, policy_ranks in enumerate(self.policy_ranks):
+                mask = predictor.tick_predictions == c
+                self.combined_rank_values[mask] = policy_ranks[mask]
 
     def rank(self, active_jobs: List[Job]) -> List[float]:
         predicted_classes = np.fromiter(
@@ -433,6 +467,13 @@ class PredictedPolicy(SchedulingPolicy):
             ranks[mask] = policy_ranks[ran_for[mask]]
 
         return ranks
+
+    def rank_values(self, job):
+        if isinstance(self.predictor, AccuracyPredictor):
+            predicted_class = self.predictor.predict(job)
+            return self.policy_ranks[predicted_class]
+
+        return self.combined_rank_values
 
 def nonstationary_service_mixture(arrival_times, service_dists):
     rng = np.random.default_rng(seed=SEED)
@@ -504,6 +545,7 @@ class Queue():
         self.completed_jobs = []
         self.job_list.reset()
 
+        print("Starting simulation!")
         while len(self.completed_jobs) != self.njobs:
             self.tick(policy)
 
@@ -519,18 +561,40 @@ class Queue():
         #     print(f"t: {self.t}, {len(self.active_jobs)}")
 
         while self.next_job < self.njobs and self.jobs[self.next_job].arrival_time <= self.t:
+            # print(f"arrival t={self.t}!")
             self.active_jobs.append(self.jobs[self.next_job])
             self.next_job += 1
 
         if len(self.active_jobs) > 0:
-            index = policy.schedule(self.active_jobs)
-            self.active_jobs[index].run(self.t, 1)
-            if self.active_jobs[index].completed:
+            index, time_to_rank_change = policy.schedule(self.active_jobs)
+            job = self.active_jobs[index]
+
+            time_to_next_arrival = np.inf
+            if self.next_job < self.njobs:
+                time_to_next_arrival = self.jobs[self.next_job].arrival_time - self.t
+
+            time_to_completion = job.service_time - job.ran_for
+
+            # time_to_rank_change = policy.time_to_rank_change(self.active_jobs, index)
+
+            dt = int(min(time_to_next_arrival, time_to_completion, time_to_rank_change))
+
+            job.run(self.t, dt)
+
+            if job.completed:
                 self.completed_jobs.append(self.active_jobs[index])
                 # Swap index to end and pop
                 self.active_jobs[index] = self.active_jobs[-1]
                 self.active_jobs.pop()
-        self.t += 1
+                # if len(self.completed_jobs) and len(self.completed_jobs) % 1000 == 0:
+                #     print(f"{len(self.completed_jobs)} jobs completed")
+
+            assert dt > 0, (
+                f"Invalid dt={dt}, t={self.t}, "
+                f"job={job.id}, ran_for={job.ran_for}"
+            )
+
+            self.t += dt
 
 def main():
     small_dist = logt(df=3.5, mu=5.7, sigma=0.2)
@@ -538,8 +602,11 @@ def main():
     large_dist = logt(df=3.5, mu=8.3, sigma=0.2)
     service_dists = [small_dist, medium_dist, large_dist]
 
-    arrival_rate = .5 / small_dist.mean()
-    q = Queue(njobs=100, arrival_rate=arrival_rate, service_dists=service_dists)
+    # arrival_rates = [x / 10 for x in range(10)]
+
+    arrival_rate = .1 / small_dist.mean()
+    print(arrival_rate)
+    q = Queue(njobs=10000, arrival_rate=arrival_rate, service_dists=service_dists)
     predictors = [MinEstimatedMeanPredictor(service_dists), CrossingPdfPredictor(service_dists), AccuracyPredictor(service_dists, 0.8)]
     policies = [PredictedPolicy(service_dists, p, s) for p in predictors for s in [Gittins, Serpt]]
     for policy in policies:
