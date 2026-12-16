@@ -1,11 +1,15 @@
 from abc import ABC, abstractmethod
 import numpy as np
+import os
 import matplotlib.pyplot as plt
 from typing import List
 from scipy import integrate, stats
 from scipy.interpolate import interp1d
 from numba import njit
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
+import pandas as pd
+import multiprocessing as mp
 
 SEED = 0
 # Simulate at a higher fidelity
@@ -231,10 +235,10 @@ class SchedulingPolicy(ABC):
         # print(future_ranks >= next_job_rank)
 
 
-        idx = first_true(future_ranks >= next_job_rank)
-        dt = idx + 1 if idx < len(future_ranks) else len(future_ranks)
+        idx = first_true(future_ranks > next_job_rank)
+        dt = idx if idx < len(future_ranks) else len(future_ranks)
         # print(f"runnign for {dt}")
-        return dt
+        return max(1, dt)
 
 
 @njit
@@ -320,6 +324,24 @@ def compute_gittins(surv, cum_surv):
 
     return indices
 
+class FCFS(SchedulingPolicy):
+    def __init__(self, service_dist):
+        self.tick_ranks = np.empty(MAX_JOB_LEN)
+
+    def rank(self, active_jobs: List[Job]) -> List[float]:
+        job_ids = np.fromiter(
+            (job.id for job in active_jobs),
+            dtype=np.int32,
+            count=len(active_jobs)
+        )
+        return job_ids
+
+    def rank_values(self, job):
+        return job.id
+
+    def time_to_rank_change(self, active_jobs, selected, ranks):
+        return np.inf
+
 class Gittins(SchedulingPolicy):
     def __init__(self, service_dist):
         self.service_dist = service_dist
@@ -342,6 +364,139 @@ class Gittins(SchedulingPolicy):
 
     def rank_values(self, job):
         return self.tick_ranks
+
+class EmpiricalGittins(SchedulingPolicy):
+    def __init__(
+        self,
+        max_job_len=MAX_JOB_LEN,
+        timescale=TIMESCALE,
+        update_interval=100,
+        min_observations=20
+    ):
+        self.max_job_len = max_job_len
+        self.timescale = timescale
+        self.update_interval = update_interval
+        self.min_observations = min_observations
+
+        self.tick_ranks = np.zeros(max_job_len + 1, dtype=np.float64)
+
+        self.observations = []
+        self.last_update = 0
+
+    def observe(self, job):
+        """
+        Record a completed job's service time.
+        """
+        self.observations.append((int(job.service_time), True))
+
+    def observe_censored(self, service_time):
+        """
+        Optionally record a censored observation.
+
+        service_time is the amount of service received,
+        not the job's eventual service requirement.
+        """
+        self.observations.append((int(service_time), False))
+
+    def estimate_survival(self):
+        """
+        Kaplan-Meier survival estimator.
+        """
+        n = self.max_job_len * self.timescale
+
+        surv = np.ones(n + 1, dtype=np.float64)
+
+        if len(self.observations) == 0:
+            return surv
+
+        observations = np.asarray(
+            self.observations, dtype=np.int64
+        )
+
+        durations = observations[:, 0]
+        events = observations[:, 1].astype(bool)
+
+        at_risk = len(durations)
+        survival = 1.0
+
+        event_times = np.unique(durations[events])
+
+        for t in event_times:
+            deaths = np.sum(
+                (durations == t) & events
+            )
+
+            censored = np.sum(
+                (durations == t) & ~events
+            )
+
+            survival *= 1.0 - deaths / at_risk
+
+            if t < len(surv):
+                surv[t:] = survival
+
+            at_risk -= deaths + censored
+
+        return surv
+
+    def update(self):
+        """
+        Recompute empirical Gittins indices.
+        """
+        if len(self.observations) < self.min_observations:
+            return
+
+        surv = self.estimate_survival()
+
+        grid = (
+            np.arange(len(surv), dtype=np.float64)
+            / self.timescale
+        )
+
+        cum_surv = integrate.cumulative_trapezoid(
+            surv,
+            grid,
+            initial=0.0
+        )
+
+        ranks = compute_gittins(surv, cum_surv)
+
+        self.tick_ranks[:len(ranks)] = ranks
+
+        # Jobs beyond the estimation horizon get the
+        # last available rank.
+        self.tick_ranks[len(ranks):] = ranks[-1]
+
+        self.last_update = len(self.observations)
+
+    def rank(self, active_jobs):
+        if (
+            len(self.observations) - self.last_update
+            >= self.update_interval
+        ):
+            self.update()
+
+        ran_for = np.fromiter(
+            (job.ran_for for job in active_jobs),
+            dtype=np.intp,
+            count=len(active_jobs)
+        )
+
+        ran_for = np.minimum(
+            ran_for, len(self.tick_ranks) - 1
+        )
+
+        return self.tick_ranks[ran_for]
+
+    def rank_values(self, job):
+        return self.tick_ranks
+
+    def time_to_rank_change(
+        self, active_jobs, selected, ranks
+    ):
+        return super().time_to_rank_change(
+            active_jobs, selected, ranks
+        )
 
 class Serpt(SchedulingPolicy):
     def __init__(self, service_dist):
@@ -374,6 +529,48 @@ class Serpt(SchedulingPolicy):
 
     def rank_values(self, job):
         return self.tick_ranks
+
+class Sept(SchedulingPolicy):
+    def __init__(self, service_dist):
+        self.service_dist = service_dist
+
+        # Expected total processing time is constant
+        # regardless of attained service.
+        mean_service = service_dist.mean() * TIMESCALE
+
+        self.tick_ranks = np.full(MAX_JOB_LEN, mean_service, dtype=np.float64)
+
+    def rank(self, active_jobs: List[Job]) -> List[float]:
+        ran_for = np.fromiter(
+            (job.ran_for for job in active_jobs),
+            dtype=np.intp,
+            count=len(active_jobs)
+        )
+
+        return self.tick_ranks[ran_for]
+
+    def rank_values(self, job):
+        return self.tick_ranks
+
+    def time_to_rank_change(self, active_jobs, selected, rank):
+        return np.inf
+
+class Srpt(SchedulingPolicy):
+    def __init__(self, service_dist=None):
+        pass
+
+    def rank(self, active_jobs: List[Job]) -> List[float]:
+        return np.fromiter(
+            (job.service_time - job.ran_for for job in active_jobs),
+            dtype=np.float64,
+            count=len(active_jobs)
+        )
+
+    def rank_values(self, job):
+        return np.array([job.service_time - job.ran_for])
+
+    def time_to_rank_change(self, active_jobs, selected, ranks):
+        return np.inf
 
 class Predictor(ABC):
     def __init__(self, service_dists):
@@ -417,21 +614,22 @@ class CrossingPdfPredictor(Predictor):
         return self.tick_predictions[min(job.ran_for, MAX_JOB_LEN - 1)]
 
 class AccuracyPredictor(Predictor):
-    def __init__(self, service_dists, accuracy):
+    def __init__(self, service_dists, accuracy, job_classes, seed=SEED):
         super().__init__(service_dists)
 
-        self.nclasses = len(service_dists)
-        if self.nclasses == 1:
-            self.probabilities = np.ones((1, 1))
+        nclasses = len(service_dists)
+        if nclasses == 1:
+            probabilities = np.ones((1, 1))
         else:
-            self.probabilities = np.full((self.nclasses, self.nclasses), (1 - accuracy) / (self.nclasses - 1))
-            np.fill_diagonal(self.probabilities, accuracy)
-        self.rng = np.random.default_rng(SEED)
+            probabilities = np.full((nclasses, nclasses), (1 - accuracy) / (nclasses - 1))
+            np.fill_diagonal(probabilities, accuracy)
+
+        rng = np.random.default_rng(seed + 1000)
         self.job_classes = {}
+        for job_id in range(len(job_classes)):
+            self.job_classes[job_id] = rng.choice(nclasses, p=probabilities[job_classes[job_id], :])
 
     def predict(self, job):
-        if job.id not in self.job_classes:
-            self.job_classes[job.id] = self.rng.choice(self.nclasses, p=self.probabilities[job.Class, :])
         return self.job_classes[job.id]
 
 class PredictedPolicy(SchedulingPolicy):
@@ -450,6 +648,9 @@ class PredictedPolicy(SchedulingPolicy):
                 self.combined_rank_values[mask] = policy_ranks[mask]
 
     def rank(self, active_jobs: List[Job]) -> List[float]:
+        if self.policy_class is FCFS:
+            return np.array([job.id for job in active_jobs])
+
         predicted_classes = np.fromiter(
             (self.predictor.predict(job) for job in active_jobs),
             dtype=np.int32,
@@ -475,62 +676,46 @@ class PredictedPolicy(SchedulingPolicy):
 
         return self.combined_rank_values
 
-def nonstationary_service_mixture(arrival_times, service_dists):
-    rng = np.random.default_rng(seed=SEED)
+    def time_to_rank_change(self, active_jobs, selected, ranks):
+        if self.policy_class is FCFS:
+            return np.inf
+        return super().time_to_rank_change(active_jobs, selected, ranks)
 
-    period_mu = 100
-    period_sigma = .1
+def service_mixture(njobs, service_dists, weights, seed=SEED):
+    rng = np.random.default_rng(seed=seed)
 
     nclasses = len(service_dists)
-    njobs = len(arrival_times)
 
     if nclasses == 1:
         classes = np.zeros(njobs, dtype=np.int32)
-        service_times = np.rint(
+        service_times = np.maximum(1, np.rint(
             service_dists[0].sample((njobs,), rng=rng) * TIMESCALE
-        ).astype(np.int64)
+            ).astype(np.int64))
         return classes, service_times
 
-    classes = np.empty(njobs, dtype=np.int32)
     service_times = np.empty(njobs, dtype=np.int64)
+    classes = rng.choice(nclasses, p=weights, size=njobs)
 
-    weights = np.full(nclasses, 1.0 / nclasses)
-    weight_shift = 0.05
-    next_change = rng.normal(period_mu, period_sigma)
-
-    for i, arrival_time in enumerate(arrival_times):
-        # Apply all distribution changes that occurred before this arrival.
-        while arrival_time >= next_change:
-            favored_class = rng.integers(nclasses)
-
-            # Shift probability mass toward the favored class.
-            weights *= 1.0 - weight_shift
-            weights[favored_class] += weight_shift
-
-            # Schedule the next change.
-            next_change += max(1.0, rng.normal(period_mu, period_sigma))
-
-        # Sample the job's class.
-        job_class = rng.choice(nclasses, p=weights)
-
-        classes[i] = job_class
-
-        # Sample its service time.
+    for i, job_class in enumerate(classes):
         service_times[i] = max(1, int(np.rint(service_dists[job_class].sample(rng=rng) * TIMESCALE)))
 
     return classes, service_times
 
 # Models M/G/1 queue
 class Queue():
-    def __init__(self, njobs, arrival_rate, service_dists):
+    def __init__(self, njobs, load, service_dists, seed=SEED):
         self.njobs = njobs
         self.t = 0
         self.next_job = 0
 
         # Keep the order of this list stable
-        arrival_times = stats.expon(scale=1 / arrival_rate).rvs(size=self.njobs, random_state=SEED) * TIMESCALE
+        nclasses = len(service_dists)
+        weights = np.full(nclasses, 1.0 / nclasses)
+
+        service_mean = sum(w * dist.mean() for w, dist in zip(weights, service_dists))
+        arrival_times = stats.expon(scale=service_mean / load).rvs(size=self.njobs, random_state=seed) * TIMESCALE
         arrival_times = np.cumsum(np.rint(arrival_times).astype(int))
-        classes, service_times = nonstationary_service_mixture(arrival_times, service_dists)
+        classes, service_times = service_mixture(self.njobs, service_dists, weights, seed=seed)
         self.job_list = JobList(self.njobs, arrival_times, classes, service_times)
         self.jobs = [Job(self.job_list, i) for i in range(self.njobs)]
 
@@ -596,40 +781,335 @@ class Queue():
 
             self.t += dt
 
-def main():
+
+def run_experiment(args):
+    load, accuracy, policy_name, njobs, seed = args
+
     small_dist = logt(df=3.5, mu=5.7, sigma=0.2)
     medium_dist = logt(df=3.5, mu=7, sigma=0.2)
     large_dist = logt(df=3.5, mu=8.3, sigma=0.2)
+
     service_dists = [small_dist, medium_dist, large_dist]
 
-    # arrival_rates = [x / 10 for x in range(10)]
+    # Generate workload using this seed.
+    rng = np.random.default_rng(seed)
 
-    arrival_rate = .1 / small_dist.mean()
-    print(arrival_rate)
-    q = Queue(njobs=10000, arrival_rate=arrival_rate, service_dists=service_dists)
-    predictors = [MinEstimatedMeanPredictor(service_dists), CrossingPdfPredictor(service_dists), AccuracyPredictor(service_dists, 0.8)]
-    policies = [PredictedPolicy(service_dists, p, s) for p in predictors for s in [Gittins, Serpt]]
-    for policy in policies:
-        print(f"-> Simulating {policy.predictor.__class__.__name__}, {policy.policy_class.__name__}:")
-        start = time.perf_counter()
-        q.simulate(policy)
-        print(f"Runtime: {time.perf_counter() - start}")
-    # gittins = Gittins(service_dist)
-    # print("-> Gittins w/ true distribution:")
-    # start = time.perf_counter()
-    # q.simulate(gittins)
-    # print(f"gittins runtime: {time.perf_counter() - start}")
-    # print("-> Serpt w/ true distribution")
-    # serpt = Serpt(service_dist)
-    # start = time.perf_counter()
-    # q.simulate(serpt)
-    # print(f"serpt runtime: {time.perf_counter() - start}")
-    # print("-> Gittins w/ predicted distribution:")
-    # gittins = Gittins(predicted_service_dist)
-    # q.simulate(gittins)
-    # print("-> Serpt w/ predicted distribution")
-    # serpt = Serpt(predicted_service_dist)
-    # q.simulate(serpt)
+    q = Queue(njobs=njobs, load=load, service_dists=service_dists, seed=seed)
+
+    policy_classes = {
+        "Gittins": Gittins,
+        "Serpt": Serpt,
+        "Sept": Sept,
+    }
+
+    predictor = AccuracyPredictor(service_dists, accuracy, q.job_list.classes, seed=seed)
+    predictor.rng = np.random.default_rng(seed)
+
+    policy = PredictedPolicy(
+        service_dists,
+        predictor,
+        policy_classes[policy_name]
+    )
+
+    start = time.perf_counter()
+    q.simulate(policy)
+    runtime = time.perf_counter() - start
+
+    return {
+        "load": load,
+        "accuracy": accuracy,
+        "policy": policy_name,
+        "seed": seed,
+        "response_time": np.mean(q.job_list.response_times) / TIMESCALE,
+        "runtime": runtime,
+        "utilization": load
+    }
+
+def run_policy_on_mixed(args):
+    load, njobs, seed, policy_name = args
+
+    small_dist = logt(df=3.5, mu=5.7, sigma=0.2)
+    medium_dist = logt(df=3.5, mu=7, sigma=0.2)
+    large_dist = logt(df=3.5, mu=8.3, sigma=0.2)
+
+    service_dists = [small_dist, medium_dist, large_dist]
+    weights = np.full(3, 1.0 / 3)
+    mixture = stats.Mixture(components=service_dists, weights=weights)
+
+    # Generate workload using this seed.
+    rng = np.random.default_rng(seed)
+
+    q = Queue(njobs=njobs, load=load, service_dists=[mixture], seed=seed)
+
+    policy_classes = {
+        "FCFS": FCFS,
+        "Srpt": Srpt,
+        "MixedGittins": Gittins,
+        "MixedSerpt": Serpt,
+        "MixedSept": Sept,
+    }
+
+    policy = policy_classes[policy_name](mixture)
+
+    start = time.perf_counter()
+    q.simulate(policy)
+    runtime = time.perf_counter() - start
+
+    return {
+        "load": load,
+        "accuracy": 1,
+        "policy": policy_name,
+        "seed": seed,
+        "response_time": np.mean(q.job_list.response_times) / TIMESCALE,
+        "runtime": runtime,
+        "utilization": load
+    }
+
+def plot1(summary, accuracies, fixed_load):
+    fig, ax = plt.subplots(figsize=(10, 7))
+
+    fixed_load = 0.8
+
+    for policy, color in [
+        ("Gittins", "black"),
+        ("Serpt", "purple"),
+        ("Sept", "blue")
+    ]:
+        subset = summary[
+            (summary["load"] == fixed_load) &
+            (summary["policy"] == policy)
+        ].sort_values("accuracy")
+
+        ax.errorbar(
+            subset["accuracy"],
+            subset["mean_response"],
+            #yerr=subset["ci95"],
+            yerr=0,
+            color=color,
+            marker="o",
+            linestyle="-",
+            capsize=4,
+            linewidth=2,
+            markersize=7,
+            label=policy
+        )
+
+    # Horizontal benchmark lines from the same summary
+    for policy, color in [
+        ("Srpt", "green"),
+        ("FCFS", "red")
+    ]:
+        benchmark = summary[
+            (summary["load"] == fixed_load) &
+            (summary["policy"] == policy)
+        ].iloc[0]
+
+        mean_response = benchmark["mean_response"]
+        ci95 = benchmark["ci95"]
+
+        ax.axhline(
+            mean_response,
+            color=color,
+            linestyle="--",
+            linewidth=2,
+            label=policy
+        )
+
+        # ax.axhspan(
+        #     mean_response - ci95,
+        #     mean_response + ci95,
+        #     color=color,
+        #     alpha=0.10
+        # )
+
+    ax.set_xlabel("Prediction accuracy")
+    ax.set_ylabel("Mean response time")
+
+    ax.set_title(
+        r"Class-aware SEPT vs Prediction Accuracy ($\rho=0.8$)"
+    )
+
+    ax.set_xticks(accuracies)
+    ax.grid(alpha=0.3)
+    ax.legend()
+
+    fig.tight_layout()
+    plt.savefig("class_aware_accuracy.png", dpi=300)
+    plt.show()
+
+def plot2(summary, accuracies, loads):
+    # Plot aggregated response times with confidence intervals.
+    fig, ax = plt.subplots(figsize=(13, 8))
+
+    colors = plt.cm.viridis(
+        np.linspace(0, 1, len(accuracies))
+    )
+
+    markers = {
+        # "Gittins": "o",
+        # "Serpt": "s",
+        "Sept": "o",
+    }
+
+    for accuracy, color in zip(accuracies, colors):
+        for policy, marker in markers.items():
+            subset = summary[
+                (summary["accuracy"] == accuracy) &
+                (summary["policy"] == policy)
+            ].sort_values("load")
+
+            ax.errorbar(
+                subset["load"],
+                subset["mean_response"],
+                # yerr=subset["ci95"],
+                yerr=0,
+                color=color,
+                marker=marker,
+                linestyle="--",
+                capsize=3,
+                markersize=5,
+                label=f"{policy}, accuracy={accuracy:.1f}"
+            )
+
+    mixed_colors = {
+        "FCFS": "green",
+        "Srpt": "purple",
+        "MixedGittins": "black",
+        "MixedSerpt": "red",
+        "MixedSept": "blue",
+    }
+
+    for policy, color in mixed_colors.items():
+        mixed = summary[summary["policy"] == policy].sort_values("load")
+
+        ax.errorbar(
+            mixed["load"],
+            mixed["mean_response"],
+            # yerr=mixed["ci95"],
+            yerr=0,
+            color=color,
+            linestyle="-",
+            linewidth=2.5,
+            capsize=4,
+            markersize=7,
+            label=f"{policy} (true mixture)"
+        )
+
+    ax.set_xlabel(r"Nominal load ($\rho = \lambda E[S]$)")
+    ax.set_ylabel("Mean response time")
+    ax.set_title(
+        f"Mean Response Time vs Load and Prediction Accuracy "
+        # f"({len(seeds)} seeds, 95% CI)"
+    )
+
+    ax.set_xticks(loads)
+    ax.grid(alpha=0.3)
+    ax.legend(ncol=3, fontsize=8)
+
+    fig.tight_layout()
+    plt.savefig("queue_simulation_results.png", dpi=200)
+    plt.show()
+
+def main():
+    loads = np.arange(0.2, 1.01, 0.2)
+    accuracies = np.arange(0.5, 1.01, 0.1)
+
+    njobs = 10000
+    seeds = list(range(10, 14))  # 20 independent repetitions
+
+    max_workers = min(8, mp.cpu_count() - 1)
+
+    raw_file = "queue_simulation_raw.csv"
+
+    if os.path.exists(raw_file):
+        df_existing = pd.read_csv(raw_file)
+        results = df_existing.to_dict("records")
+        print(f"Loaded {len(results)} existing results.")
+    else:
+        results = []
+        print("No existing results found. Starting fresh.")
+
+    completed = {(row["load"], row["accuracy"], row["policy"], row["seed"]) for row in results}
+
+    prediction_policies = ["Gittins", "Serpt", "Sept"]
+    # prediction_policies = ["Sept"]
+    prediction_experiments = [
+        (load, accuracy, policy, njobs, seed)
+        for seed in seeds
+        for load in loads
+        for accuracy in accuracies
+        for policy in prediction_policies
+    ]
+    prediction_experiments = [x for x in prediction_experiments if (x[0], x[1], x[2], x[4]) not in completed]
+
+    mixed_policies = ["FCFS", "Srpt", "MixedGittins", "MixedSerpt", "MixedSept"]
+    mixed_experiments = [
+        (load, njobs, seed, policy)
+        for seed in seeds
+        for load in loads
+        for policy in mixed_policies
+    ]
+    mixed_experiments = [x for x in mixed_experiments if (x[0], 1.0, x[3], x[2]) not in completed]
+
+    print(f"Total experiments: {len(prediction_experiments) + len(mixed_experiments)}")
+    print(f"Number of seeds: {len(seeds)}")
+    print(f"Workers: {max_workers}")
+
+    with ProcessPoolExecutor(max_workers=max_workers) as executor:
+        futures = {executor.submit(run_experiment, args): args for args in prediction_experiments}
+        futures.update({executor.submit(run_policy_on_mixed, args): args for args in mixed_experiments})
+
+        for i, future in enumerate(as_completed(futures), 1):
+            result = future.result()
+            results.append(result)
+
+            pd.DataFrame(results).to_csv(raw_file, index=False)
+
+            print(
+                f"[{i}/{len(futures)}] "
+                f"Load={result['load']:.2f}, "
+                f"Accuracy={result['accuracy']:.1f}, "
+                f"Policy={result['policy']}, "
+                f"Seed={result['seed']}, "
+                f"Response={result['response_time']:.2f}"
+            )
+
+    df = pd.DataFrame(results)
+
+    # Save individual experiment results.
+    df.to_csv("queue_simulation_raw.csv", index=False)
+
+    # Aggregate across seeds.
+    summary = (
+        df.groupby(["load", "accuracy", "policy"])
+        .agg(
+            mean_response=("response_time", "mean"),
+            std_response=("response_time", "std"),
+            mean_runtime=("runtime", "mean"),
+            mean_utilization=("utilization", "mean"),
+            n=("response_time", "count")
+        )
+        .reset_index()
+    )
+
+    # 95% confidence interval using Student's t distribution.
+    summary["sem"] = (summary["std_response"] / np.sqrt(summary["n"]))
+
+    summary["ci95"] = (stats.t.ppf(0.975, summary["n"] - 1) * summary["sem"])
+
+    summary.to_csv("queue_simulation_summary.csv", index=False)
+
+    print(
+        summary.pivot_table(
+            index="load",
+            columns=["policy", "accuracy"],
+            values="mean_response"
+        ).round(2).to_string()
+    )
+
+    plot1(summary, accuracies, fixed_load=0.8)
+    plot2(summary, accuracies, loads)
 
 if __name__ == '__main__':
+    mp.freeze_support()
     main()
