@@ -611,39 +611,6 @@ class Predictor(ABC):
     def predict(self, job: Job):
         pass
 
-class MinEstimatedMeanPredictor(Predictor):
-    def __init__(self, service_dists):
-        super().__init__(service_dists)
-        self.nclasses = len(service_dists)
-        grid = np.arange(MAX_JOB_LEN, dtype=np.float64)
-
-        remaining_means = np.empty((self.nclasses, MAX_JOB_LEN), dtype=np.float64)
-
-        for c, dist in enumerate(service_dists):
-            surv = np.asarray(dist.ccdf(grid), dtype=np.float64)
-            tail_integral = -integrate.cumulative_trapezoid(surv[::-1], grid[::-1], initial=0.0)[::-1]
-            remaining_means[c] = np.divide(tail_integral, surv, out=np.full(MAX_JOB_LEN, np.inf), where=surv > 0)
-
-        self.tick_predictions = np.argmin(remaining_means, axis=0).astype(np.int32)
-
-    def predict(self, job):
-        return self.tick_predictions[min(job.ran_for, MAX_JOB_LEN - 1)]
-
-class CrossingPdfPredictor(Predictor):
-    def __init__(self, service_dists):
-        super().__init__(service_dists)
-        self.nclasses = len(service_dists)
-
-        if self.nclasses == 0:
-            raise ValueError("At least one service distribution is required")
-
-        grid = np.arange(MAX_JOB_LEN)
-        pdfs = np.asarray([dist.pdf(grid) for dist in service_dists])
-        self.tick_predictions = np.argmax(pdfs, axis=0).astype(np.int32)
-
-    def predict(self, job):
-        return self.tick_predictions[min(job.ran_for, MAX_JOB_LEN - 1)]
-
 class AccuracyPredictor(Predictor):
     def __init__(self, service_dists, accuracy, job_classes, seed=SEED):
         super().__init__(service_dists)
