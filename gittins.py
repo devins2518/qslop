@@ -17,6 +17,36 @@ TIMESCALE = 1
 # Max job len is 10000 seconds
 MAX_JOB_LEN = 10000
 
+plt.rcParams['font.size'] = 18
+
+mixed_colors = {
+    "Sept": "green",
+    "Serpt": "purple",
+    "Gittins": "brown",
+    "FCFS": "red",
+    "Srpt": "green",
+    "MixedGittins": "blue",
+    "MixedSerpt": "orange",
+}
+
+name_change = {
+    "Sept": "CA SEPT",
+    "Serpt": "CA SERPT",
+    "Gittins": "CA Gittins",
+    "FCFS": "FCFS",
+    "Srpt": "SRPT",
+    "MixedGittins": "CU Gittins",
+    "MixedSerpt": "CU SERPT",
+}
+
+
+mixture_weights = [
+    (1/3, 1/3, 1/3),
+    (0.8, 0.1, 0.1),
+    (0.1, 0.8, 0.1),
+    (0.1, 0.1, 0.8),
+]
+
 class LogT:
     def __init__(self, a=0.0, b=np.inf):
         if a < 0 or b <= a:
@@ -109,6 +139,10 @@ class LogT:
         return self.icdf(q, df, mu, sigma)
 
 logt = stats.make_distribution(LogT(a=0.0, b=MAX_JOB_LEN))
+small_dist = logt(df=3.5, mu=5.7, sigma=0.2)
+medium_dist = logt(df=3.5, mu=7, sigma=0.2)
+large_dist = logt(df=3.5, mu=8.3, sigma=0.2)
+service_dists = [small_dist, medium_dist, large_dist]
 
 class JobList():
     def __init__(self, njobs, arrival_times, classes, service_times):
@@ -244,7 +278,7 @@ class SchedulingPolicy(ABC):
 @njit
 def compute_gittins(surv, cum_surv):
     n = len(surv) - 1
-    indices = np.full(n, -np.inf)
+    indices = np.full(n, 1 / np.inf)
 
     # Future points, ordered by decreasing x coordinate.
     hull = np.empty(n + 1, dtype=np.int64)
@@ -289,10 +323,7 @@ def compute_gittins(surv, cum_surv):
             denominator = cum_surv[j] - x0
 
             if denominator > 1e-15:
-                indices[i] = -max(
-                    0.0,
-                    (y0 - surv[j]) / denominator
-                )
+                indices[i] = max(0.0, 1 / ((y0 - surv[j]) / denominator))
             else:
                 indices[i] = 0.0
 
@@ -616,6 +647,7 @@ class CrossingPdfPredictor(Predictor):
 class AccuracyPredictor(Predictor):
     def __init__(self, service_dists, accuracy, job_classes, seed=SEED):
         super().__init__(service_dists)
+        accuracy = min(accuracy, 1.0)
 
         nclasses = len(service_dists)
         if nclasses == 1:
@@ -703,14 +735,18 @@ def service_mixture(njobs, service_dists, weights, seed=SEED):
 
 # Models M/G/1 queue
 class Queue():
-    def __init__(self, njobs, load, service_dists, seed=SEED):
+    def __init__(self, njobs, load, service_dists, weights, seed=SEED):
         self.njobs = njobs
         self.t = 0
         self.next_job = 0
 
         # Keep the order of this list stable
         nclasses = len(service_dists)
-        weights = np.full(nclasses, 1.0 / nclasses)
+        weights = np.asarray(weights)
+
+        if np.any(weights < 0) or not np.isclose(weights.sum(), 1.0):
+            raise ValueError("Weights must be nonnegative and sum to 1")
+        self.weights = weights
 
         service_mean = sum(w * dist.mean() for w, dist in zip(weights, service_dists))
         arrival_times = stats.expon(scale=service_mean / load).rvs(size=self.njobs, random_state=seed) * TIMESCALE
@@ -783,18 +819,13 @@ class Queue():
 
 
 def run_experiment(args):
-    load, accuracy, policy_name, njobs, seed = args
-
-    small_dist = logt(df=3.5, mu=5.7, sigma=0.2)
-    medium_dist = logt(df=3.5, mu=7, sigma=0.2)
-    large_dist = logt(df=3.5, mu=8.3, sigma=0.2)
-
-    service_dists = [small_dist, medium_dist, large_dist]
+    load, accuracy, policy_name, njobs, seed, weight_idx = args
+    weights = mixture_weights[weight_idx]
 
     # Generate workload using this seed.
     rng = np.random.default_rng(seed)
 
-    q = Queue(njobs=njobs, load=load, service_dists=service_dists, seed=seed)
+    q = Queue(njobs=njobs, load=load, service_dists=service_dists, weights=weights, seed=seed)
 
     policy_classes = {
         "Gittins": Gittins,
@@ -820,26 +851,22 @@ def run_experiment(args):
         "accuracy": accuracy,
         "policy": policy_name,
         "seed": seed,
+        "weight_idx": weight_idx,
         "response_time": np.mean(q.job_list.response_times) / TIMESCALE,
         "runtime": runtime,
         "utilization": load
     }
 
 def run_policy_on_mixed(args):
-    load, njobs, seed, policy_name = args
+    load, njobs, seed, policy_name, weight_idx = args
+    weights = mixture_weights[weight_idx]
 
-    small_dist = logt(df=3.5, mu=5.7, sigma=0.2)
-    medium_dist = logt(df=3.5, mu=7, sigma=0.2)
-    large_dist = logt(df=3.5, mu=8.3, sigma=0.2)
-
-    service_dists = [small_dist, medium_dist, large_dist]
-    weights = np.full(3, 1.0 / 3)
     mixture = stats.Mixture(components=service_dists, weights=weights)
 
     # Generate workload using this seed.
     rng = np.random.default_rng(seed)
 
-    q = Queue(njobs=njobs, load=load, service_dists=[mixture], seed=seed)
+    q = Queue(njobs=njobs, load=load, service_dists=[mixture], weights=[1.0], seed=seed)
 
     policy_classes = {
         "FCFS": FCFS,
@@ -860,45 +887,39 @@ def run_policy_on_mixed(args):
         "accuracy": 1,
         "policy": policy_name,
         "seed": seed,
+        "weight_idx": weight_idx,
         "response_time": np.mean(q.job_list.response_times) / TIMESCALE,
         "runtime": runtime,
         "utilization": load
     }
 
-def plot1(summary, accuracies, fixed_load):
+def plot1(name, summary, accuracies, fixed_load):
     fig, ax = plt.subplots(figsize=(10, 7))
 
     fixed_load = 0.8
 
-    for policy, color in [
-        ("Gittins", "black"),
-        ("Serpt", "purple"),
-        ("Sept", "blue")
-    ]:
+    for policy in ["Sept", "Serpt", "Gittins"]:
         subset = summary[
             (summary["load"] == fixed_load) &
             (summary["policy"] == policy)
         ].sort_values("accuracy")
 
-        ax.errorbar(
+        ax.plot(
             subset["accuracy"],
             subset["mean_response"],
-            #yerr=subset["ci95"],
-            yerr=0,
-            color=color,
+            # yerr=subset["ci95"],
+            # yerr=0,
+            color=mixed_colors[policy],
             marker="o",
             linestyle="-",
-            capsize=4,
+            # capsize=4,
             linewidth=2,
             markersize=7,
-            label=policy
+            label=f"{name_change[policy]}"
         )
 
     # Horizontal benchmark lines from the same summary
-    for policy, color in [
-        ("Srpt", "green"),
-        ("FCFS", "red")
-    ]:
+    for policy in ["FCFS","MixedSerpt","MixedGittins","Srpt"]:
         benchmark = summary[
             (summary["load"] == fixed_load) &
             (summary["policy"] == policy)
@@ -909,10 +930,10 @@ def plot1(summary, accuracies, fixed_load):
 
         ax.axhline(
             mean_response,
-            color=color,
+            color=mixed_colors[policy],
             linestyle="--",
             linewidth=2,
-            label=policy
+            label=f"{name_change[policy]}"
         )
 
         # ax.axhspan(
@@ -922,11 +943,11 @@ def plot1(summary, accuracies, fixed_load):
         #     alpha=0.10
         # )
 
-    ax.set_xlabel("Prediction accuracy")
-    ax.set_ylabel("Mean response time")
+    ax.set_xlabel("Prediction accuracy (%)")
+    ax.set_ylabel("Mean response time (ticks)")
 
     ax.set_title(
-        r"Class-aware SEPT vs Prediction Accuracy ($\rho=0.8$)"
+        "Mean Response Time vs Prediction Accuracy\n for CA Schedulers " r"($\rho=0.8$)"
     )
 
     ax.set_xticks(accuracies)
@@ -934,15 +955,15 @@ def plot1(summary, accuracies, fixed_load):
     ax.legend()
 
     fig.tight_layout()
-    plt.savefig("class_aware_accuracy.png", dpi=300)
+    plt.savefig(f"{name}_class_aware_accuracy.png", dpi=300)
     plt.show()
 
-def plot2(summary, accuracies, loads):
+def plot2(name, summary, accuracies, loads):
     # Plot aggregated response times with confidence intervals.
     fig, ax = plt.subplots(figsize=(13, 8))
 
     colors = plt.cm.viridis(
-        np.linspace(0, 1, len(accuracies))
+        np.linspace(0, 1, len(accuracies) // 2 + 1)
     )
 
     markers = {
@@ -951,75 +972,184 @@ def plot2(summary, accuracies, loads):
         "Sept": "o",
     }
 
-    for accuracy, color in zip(accuracies, colors):
+    for accuracy, color in zip(accuracies[::2], colors):
         for policy, marker in markers.items():
             subset = summary[
                 (summary["accuracy"] == accuracy) &
                 (summary["policy"] == policy)
             ].sort_values("load")
 
-            ax.errorbar(
+            ax.plot(
                 subset["load"],
                 subset["mean_response"],
                 # yerr=subset["ci95"],
-                yerr=0,
+                # yerr=0,
                 color=color,
                 marker=marker,
                 linestyle="--",
-                capsize=3,
+                # capsize=3,
                 markersize=5,
-                label=f"{policy}, accuracy={accuracy:.1f}"
+                label=f"{name_change[policy]}, acc={accuracy:.1f}"
             )
 
-    mixed_colors = {
-        "FCFS": "green",
-        "Srpt": "purple",
-        "MixedGittins": "black",
-        "MixedSerpt": "red",
-        "MixedSept": "blue",
-    }
-
-    for policy, color in mixed_colors.items():
+    for policy in ["FCFS", "MixedSerpt", "MixedGittins", "Srpt"]:
         mixed = summary[summary["policy"] == policy].sort_values("load")
 
-        ax.errorbar(
+        ax.plot(
             mixed["load"],
             mixed["mean_response"],
             # yerr=mixed["ci95"],
-            yerr=0,
-            color=color,
+            # yerr=0,
+            color=mixed_colors[policy],
             linestyle="-",
             linewidth=2.5,
-            capsize=4,
+            # capsize=4,
             markersize=7,
-            label=f"{policy} (true mixture)"
+            label=f"{name_change[policy]}"
         )
 
     ax.set_xlabel(r"Nominal load ($\rho = \lambda E[S]$)")
-    ax.set_ylabel("Mean response time")
-    ax.set_title(
-        f"Mean Response Time vs Load and Prediction Accuracy "
-        # f"({len(seeds)} seeds, 95% CI)"
-    )
+    ax.set_ylabel("Mean response time (ticks)")
+    ax.set_title(f"Mean Response Time vs Load and Prediction Accuracy")
 
+    max_y = max(line.get_ydata()[:-1].max() for line in ax.get_lines())
     ax.set_xticks(loads)
+    ax.set_xlim(left=0.15, right=0.95)
+    ax.set_ylim(bottom=0, top=max_y * 1.25)
     ax.grid(alpha=0.3)
-    ax.legend(ncol=3, fontsize=8)
+    ax.legend(ncol=2)
 
     fig.tight_layout()
-    plt.savefig("queue_simulation_results.png", dpi=200)
+    plt.savefig(f"{name}_queue_simulation_results.png", dpi=200)
+    plt.show()
+
+def plot3(name, service_dist):
+    gittins = Gittins(service_dist)
+    serpt = Serpt(service_dist)
+
+    x = np.arange(MAX_JOB_LEN)
+
+    gittins_ranks = gittins.tick_ranks
+    serpt_ranks = serpt.tick_ranks
+
+    fig, ax = plt.subplots(figsize=(12, 7))
+
+    ax.plot(
+        x,
+        serpt_ranks,
+        label="SERPT",
+        color="red",
+        linewidth=2
+    )
+
+    ax.plot(
+        x,
+        gittins_ranks,
+        label="Gittins index",
+        color="black",
+        linewidth=2
+    )
+
+    ax.set_xlabel("Attained service time (ticks)")
+    ax.set_ylabel("Rank (lower is higher priority)")
+
+    ax.set_title("Gittins Rank vs SERPT Rank")
+
+    ax.legend()
+    ax.grid(alpha=0.3)
+
+    fig.tight_layout()
+    plt.savefig(f"{name}_gittins_vs_serpt.png", dpi=300)
+    plt.show()
+
+def plot4(name, policy):
+    small_policy = policy(small_dist)
+    medium_policy = policy(medium_dist)
+    large_policy = policy(large_dist)
+    mixed_policy = policy(stats.Mixture(components=service_dists, weights=mixture_weights[0]))
+    policies = [small_policy, medium_policy, large_policy, mixed_policy]
+    labels = ["Small", "Medium", "Large", "Mixture"]
+
+    x = np.arange(MAX_JOB_LEN)
+
+    fig, ax = plt.subplots(figsize=(12, 7))
+
+    for pol, label in zip(policies, labels):
+        ax.plot(
+            x,
+            pol.tick_ranks,
+            label=label,
+            #color="red",
+            linewidth=5
+        )
+
+    ax.set_xlabel("Attained service time (ticks)")
+    ax.set_ylabel("Rank (lower is higher priority)")
+
+    ax.set_title(f"Per Distribution {name} Rank")
+
+    ax.legend()
+    ax.grid(alpha=0.3)
+
+    fig.tight_layout()
+    plt.savefig(f"{name}_per_distribution.png", dpi=300)
+    plt.show()
+
+def make_key(load, accuracy, policy, seed, weight_idx):
+    return (
+        round(float(load), 8),
+        round(float(accuracy), 8),
+        str(policy),
+        int(seed),
+        int(weight_idx)
+    )
+
+def mixture_plot():
+    # Evaluation grid
+    x = np.linspace(0, MAX_JOB_LEN, 10000)
+
+    # Individual PDFs
+    pdfs = [dist.pdf(x) for dist in service_dists]
+
+    # Mixture PDF
+    fig, ax = plt.subplots(figsize=(12, 6))
+
+    colors = ["red", "purple", "brown", "pink"]
+    labels = ["Equal weights", "Small skewed", "Medium skewed", "Large skewed"]
+    for color, label, weight in zip(colors, labels, mixture_weights[:1]):
+        mixture = stats.Mixture(components=service_dists, weights=weight)
+        mixture_pdf = sum(w * pdf for w, pdf in zip(weight, pdfs))
+        ax.plot(x, mixture_pdf, color=color, linewidth=2.5,
+                label=label)
+
+    colors = ["blue", "orange", "green"]
+    labels = ["Small jobs", "Medium jobs", "Large jobs"]
+
+    for pdf, color, label in zip(pdfs, colors, labels):
+        ax.plot(x, pdf, color=color, alpha=0.7,
+                linestyle="--", label=label)
+
+    ax.set_xlabel("Service time (ticks)")
+    ax.set_ylabel("Probability density")
+    ax.set_title("Service Time Distribution: Equal-Weight Mixture")
+    ax.legend()
+    ax.grid(alpha=0.3)
+
+    fig.tight_layout()
+    plt.savefig("mixture_pdf.png", dpi=300)
     plt.show()
 
 def main():
-    loads = np.arange(0.2, 1.01, 0.2)
-    accuracies = np.arange(0.5, 1.01, 0.1)
+    loads = np.round(np.arange(0.2, 1.01, 0.1), decimals=8)
+    accuracies = np.round(np.arange(0.5, 1.01, 0.05), decimals=8)
 
     njobs = 10000
-    seeds = list(range(10, 14))  # 20 independent repetitions
+    nseeds = 20
+    seeds = list(range(10, 10 + nseeds))
 
     max_workers = min(8, mp.cpu_count() - 1)
 
-    raw_file = "queue_simulation_raw.csv"
+    raw_file = "queue_simulation_raw_cleaned.csv"
 
     if os.path.exists(raw_file):
         df_existing = pd.read_csv(raw_file)
@@ -1029,27 +1159,37 @@ def main():
         results = []
         print("No existing results found. Starting fresh.")
 
-    completed = {(row["load"], row["accuracy"], row["policy"], row["seed"]) for row in results}
+    df = pd.DataFrame(results)
+
+    key_cols = ["load", "accuracy", "policy", "seed", "weight_idx"]
+
+    duplicates = df[df.duplicated(key_cols, keep=False)]
+
+    print("Duplicate rows:", len(duplicates))
+    print(duplicates.groupby(key_cols).size().sort_values(ascending=False))
+
+    completed = {make_key(row["load"], row["accuracy"], row["policy"], row["seed"], row["weight_idx"]) for row in results}
 
     prediction_policies = ["Gittins", "Serpt", "Sept"]
-    # prediction_policies = ["Sept"]
     prediction_experiments = [
-        (load, accuracy, policy, njobs, seed)
+        (load, accuracy, policy, njobs, seed, weight_idx)
+        for weight_idx in range(len(mixture_weights))
         for seed in seeds
         for load in loads
         for accuracy in accuracies
         for policy in prediction_policies
     ]
-    prediction_experiments = [x for x in prediction_experiments if (x[0], x[1], x[2], x[4]) not in completed]
+    prediction_experiments = [x for x in prediction_experiments if make_key(x[0], x[1], x[2], x[4], x[5]) not in completed]
 
     mixed_policies = ["FCFS", "Srpt", "MixedGittins", "MixedSerpt", "MixedSept"]
     mixed_experiments = [
-        (load, njobs, seed, policy)
+        (load, njobs, seed, policy, weight_idx)
+        for weight_idx in range(len(mixture_weights))
         for seed in seeds
         for load in loads
         for policy in mixed_policies
     ]
-    mixed_experiments = [x for x in mixed_experiments if (x[0], 1.0, x[3], x[2]) not in completed]
+    mixed_experiments = [x for x in mixed_experiments if make_key(x[0], 1.0, x[3], x[2], x[4]) not in completed]
 
     print(f"Total experiments: {len(prediction_experiments) + len(mixed_experiments)}")
     print(f"Number of seeds: {len(seeds)}")
@@ -1081,7 +1221,7 @@ def main():
 
     # Aggregate across seeds.
     summary = (
-        df.groupby(["load", "accuracy", "policy"])
+        df.groupby(["load", "accuracy", "policy", "weight_idx"])
         .agg(
             mean_response=("response_time", "mean"),
             std_response=("response_time", "std"),
@@ -1107,8 +1247,33 @@ def main():
         ).round(2).to_string()
     )
 
-    plot1(summary, accuracies, fixed_load=0.8)
-    plot2(summary, accuracies, loads)
+    plot3("small", small_dist)
+    plot3("medium", medium_dist)
+    plot3("large", large_dist)
+    plot3("mixture", stats.Mixture(components=service_dists, weights=mixture_weights[0]))
+
+    mixture_plot()
+
+    plot4("Gittins", Gittins)
+    plot4("SERPT", Serpt)
+    plot4("SEPT", Sept)
+
+    summary_equal_weights = summary[summary["weight_idx"] == 0].copy()
+    plot1("equal_weight", summary_equal_weights, accuracies, fixed_load=0.8)
+    plot2("equal_weight", summary_equal_weights, accuracies, loads)
+
+    summary_small_weights = summary[summary["weight_idx"] == 1].copy()
+    plot1("small_skew", summary_small_weights, accuracies, fixed_load=0.8)
+    plot2("small_skew", summary_small_weights, accuracies, loads)
+
+    summary_medium_weights = summary[summary["weight_idx"] == 2].copy()
+    plot1("medium_skew", summary_medium_weights, accuracies, fixed_load=0.8)
+    plot2("medium_skew", summary_medium_weights, accuracies, loads)
+
+    summary_large_weights = summary[summary["weight_idx"] == 3].copy()
+    plot1("large_skew", summary_large_weights, accuracies, fixed_load=0.8)
+    plot2("large_skew", summary_large_weights, accuracies, loads)
+
 
 if __name__ == '__main__':
     mp.freeze_support()
